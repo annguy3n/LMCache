@@ -23,6 +23,10 @@ from google.cloud.bigtable.data import (
     SetCell,
     row_filters,
 )
+from google.cloud.bigtable.data.exceptions import (
+    FailedMutationEntryError,
+    MutationsExceptionGroup,
+)
 import google.api_core.exceptions as google_exceptions
 import google.auth
 
@@ -70,9 +74,16 @@ def _object_key_to_string(key: ObjectKey) -> str:
     return encode_storage_key(key)
 
 
-def _is_connection_error(exc: BaseException) -> bool:
-    """Check if the given exception is a connection-class error."""
-    return isinstance(
+def _is_connection_error(exc: BaseException, _seen: Optional[set[int]] = None) -> bool:
+    """Check if ``exc`` (or any nested exception in a group) is connection-class."""
+    if _seen is None:
+        _seen = set()
+    exc_id = id(exc)
+    if exc_id in _seen:
+        return False
+    _seen.add(exc_id)
+
+    if isinstance(
         exc,
         (
             google_exceptions.DeadlineExceeded,
@@ -80,7 +91,65 @@ def _is_connection_error(exc: BaseException) -> bool:
             TimeoutError,
             ConnectionError,
         ),
-    )
+    ):
+        return True
+
+    sub_excs = getattr(exc, "exceptions", None)
+    if isinstance(sub_excs, (tuple, list)):
+        if any(
+            isinstance(sub, BaseException) and _is_connection_error(sub, _seen)
+            for sub in sub_excs
+        ):
+            return True
+
+    cause = exc.__cause__
+    if isinstance(cause, BaseException) and _is_connection_error(cause, _seen):
+        return True
+    return False
+
+
+async def _bulk_mutate_entries(
+    table: Any,
+    entries: list[RowMutationEntry],
+    operation_timeout: float,
+    **kwargs: Any,
+) -> list[Optional[Exception]]:
+    """Run ``bulk_mutate_rows`` and return per-entry errors (``None`` = success).
+
+    ``TableAsync.bulk_mutate_rows`` returns ``None`` on full success and raises
+    ``MutationsExceptionGroup`` wrapping per-entry ``FailedMutationEntryError``
+    instances on partial or total failure.
+    """
+    if not entries:
+        return []
+    try:
+        raw_results = await table.bulk_mutate_rows(
+            entries,
+            operation_timeout=operation_timeout,
+            **kwargs,
+        )
+    except MutationsExceptionGroup as exc_group:
+        if not exc_group.exceptions:
+            return [exc_group] * len(entries)
+        outcomes: list[Optional[Exception]] = [None] * len(entries)
+        for sub_exc in exc_group.exceptions:
+            if (
+                isinstance(sub_exc, FailedMutationEntryError)
+                and isinstance(sub_exc.index, int)
+                and not isinstance(sub_exc.index, bool)
+                and 0 <= sub_exc.index < len(entries)
+                and outcomes[sub_exc.index] is None
+            ):
+                outcomes[sub_exc.index] = sub_exc
+            else:
+                return [exc_group] * len(entries)
+        return outcomes
+    except Exception as e:
+        return [e] * len(entries)
+
+    if raw_results is None:
+        return [None] * len(entries)
+    return list(raw_results)
 
 
 def _extract_shards_from_row(row: Any, family_name: str) -> dict[str, bytes]:
@@ -351,7 +420,7 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         # Google async Bigtable client (initialized lazily)
         self._client: Optional[BigtableDataClientAsync] = None
-        self._table = None
+        self._table: Any = None
 
         # Dedicated background loop & thread
         self._loop = asyncio.new_event_loop()
@@ -828,17 +897,12 @@ class BigtableL2Adapter(L2AdapterInterface):
                     results = []
 
                     async def flush_unsharded_batch(batch):
-                        if not batch:
-                            return []
-                        try:
-                            res = await table.bulk_mutate_rows(
-                                batch,
-                                operation_timeout=self._config.write_timeout_sec,
-                                **kwargs,
-                            )
-                            return res if res is not None else [None] * len(batch)
-                        except Exception as e:
-                            return [e] * len(batch)
+                        return await _bulk_mutate_entries(
+                            table,
+                            batch,
+                            self._config.write_timeout_sec,
+                            **kwargs,
+                        )
 
                     for (rk, _), d in zip(valid_keys_data, prepared_data, strict=True):
                         blob_size = len(d)
@@ -865,11 +929,16 @@ class BigtableL2Adapter(L2AdapterInterface):
                 for (key, key_str, size), result in zip(indexed, results, strict=True):
                     if result is not None:
                         success = False
-                        last_error = (
+                        err = (
                             result
                             if isinstance(result, BaseException)
                             else Exception(str(result))
                         )
+                        if last_error is None or (
+                            _is_connection_error(err)
+                            and not _is_connection_error(last_error)
+                        ):
+                            last_error = err
                         logger.error(
                             "BigtableL2Adapter write failed for %s: %s",
                             key_str,
@@ -1189,14 +1258,12 @@ class BigtableL2Adapter(L2AdapterInterface):
                     kwargs["app_profile_id"] = self._config.app_profile_id
 
                 # Bulk mutate row deletions
-                results = await table.bulk_mutate_rows(
+                results = await _bulk_mutate_entries(
+                    table,
                     entries,
-                    operation_timeout=self._config.write_timeout_sec,
+                    self._config.write_timeout_sec,
                     **kwargs,
                 )
-
-                if results is None:
-                    results = [None] * len(entries)
 
                 for (key, key_str), result in zip(indexed, results, strict=True):
                     if result is not None:

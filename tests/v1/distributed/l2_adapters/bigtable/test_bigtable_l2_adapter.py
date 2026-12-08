@@ -5,12 +5,23 @@ Unit tests for BigtableL2Adapter.
 
 # Standard
 from contextvars import ContextVar
+from typing import Any
 from unittest import mock
 import asyncio
 import threading
 
 # Third Party
-from google.api_core.exceptions import DeadlineExceeded
+from google.api_core.exceptions import (
+    DeadlineExceeded,
+    InvalidArgument,
+    PermissionDenied,
+    ServiceUnavailable,
+)
+from google.cloud.bigtable.data.exceptions import (
+    FailedMutationEntryError,
+    MutationsExceptionGroup,
+    RetryExceptionGroup,
+)
 import pytest
 import torch
 
@@ -96,7 +107,6 @@ class FakeTable:
         # Standard
         import time
 
-        results = []
         for entry in entries:
             with _BACKEND_LOCK:
                 for mut in entry.mutations:
@@ -115,8 +125,7 @@ class FakeTable:
                         )
                     elif mut_type == "DeleteAllFromRow":
                         _BACKEND_DATA.pop(entry.row_key, None)
-            results.append(None)
-        return results
+        return None
 
     async def read_row(
         self, row_key: bytes, *, row_filter=None, operation_timeout=None
@@ -176,14 +185,16 @@ def setup_bigtable_mocks():
         yield
 
 
-def create_test_config() -> BigtableL2AdapterConfig:
-    return BigtableL2AdapterConfig(
-        project_id=TEST_PROJECT,
-        instance_id=TEST_INSTANCE,
-        table_name=TEST_TABLE,
-        family_name="cf",
-        column_name="data",
-    )
+def create_test_config(**overrides: Any) -> BigtableL2AdapterConfig:
+    params: dict[str, Any] = {
+        "project_id": TEST_PROJECT,
+        "instance_id": TEST_INSTANCE,
+        "table_name": TEST_TABLE,
+        "family_name": "cf",
+        "column_name": "data",
+    }
+    params.update(overrides)
+    return BigtableL2AdapterConfig(**params)
 
 
 def create_test_key(chunk_id: int) -> ObjectKey:
@@ -825,3 +836,302 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+    def test_unsharded_store_mutations_exception_group_circuit_breaker(self) -> None:
+        class FailingBulkTable(FakeTable):
+            def __init__(self, exc_factory):
+                self._exc_factory = exc_factory
+
+            async def bulk_mutate_rows(
+                self, entries, *, operation_timeout=None, **kwargs
+            ):
+                raise self._exc_factory(entries)
+
+        # 1. Connection-class errors inside MutationsExceptionGroup (including nested
+        #    RetryExceptionGroup) must trip the circuit breaker after 3 failures.
+        conn_errors = [
+            lambda es: MutationsExceptionGroup(
+                [FailedMutationEntryError(0, es[0], ServiceUnavailable("down"))],
+                len(es),
+            ),
+            lambda es: MutationsExceptionGroup(
+                [
+                    FailedMutationEntryError(
+                        0,
+                        es[0],
+                        RetryExceptionGroup(
+                            [ServiceUnavailable("down"), DeadlineExceeded("timeout")]
+                        ),
+                    )
+                ],
+                len(es),
+            ),
+            lambda es: MutationsExceptionGroup(
+                [FailedMutationEntryError(0, es[0], DeadlineExceeded("timeout"))],
+                len(es),
+            ),
+        ]
+        call_idx = 0
+
+        def _next_conn_exc(entries):
+            nonlocal call_idx
+            exc = conn_errors[min(call_idx, len(conn_errors) - 1)](entries)
+            call_idx += 1
+            return exc
+
+        adapter = BigtableL2Adapter(create_test_config(layer_group_size=0))
+        try:
+            adapter._table = FailingBulkTable(_next_conn_exc)
+            for i in range(3):
+                tid = adapter.submit_store_task(
+                    [create_test_key(600 + i)], [create_test_memory_obj(10 + i, 256)]
+                )
+                assert wait_for_event(adapter.get_store_event_fd())
+                assert not adapter.pop_completed_store_tasks()[tid].is_successful()
+
+            status = adapter.report_status()
+            assert status["connection_disabled"] is True
+            assert status["connection_failures"] == 3
+            assert status["is_healthy"] is False
+        finally:
+            adapter.close()
+
+        # 2. Non-connection errors in MutationsExceptionGroup must NOT trip it.
+        adapter2 = BigtableL2Adapter(create_test_config(layer_group_size=0))
+        try:
+            adapter2._table = FailingBulkTable(
+                lambda es: MutationsExceptionGroup(
+                    [FailedMutationEntryError(0, es[0], InvalidArgument("bad"))],
+                    len(es),
+                )
+            )
+            for i in range(4):
+                tid = adapter2.submit_store_task(
+                    [create_test_key(620 + i)], [create_test_memory_obj(20 + i, 256)]
+                )
+                assert wait_for_event(adapter2.get_store_event_fd())
+                assert not adapter2.pop_completed_store_tasks()[tid].is_successful()
+
+            status2 = adapter2.report_status()
+            assert status2["connection_disabled"] is False
+            assert status2["connection_failures"] == 0
+        finally:
+            adapter2.close()
+
+    def test_unsharded_store_partial_mutations_exception_group_commits_succeeded_keys(
+        self,
+    ) -> None:
+        class PartialStoreTable(FakeTable):
+            async def bulk_mutate_rows(
+                self, entries, *, operation_timeout=None, **kwargs
+            ):
+                # Commit entry 0, fail entry 1
+                await super().bulk_mutate_rows(
+                    [entries[0]], operation_timeout=operation_timeout, **kwargs
+                )
+                raise MutationsExceptionGroup(
+                    [FailedMutationEntryError(1, entries[1], InvalidArgument("bad"))],
+                    len(entries),
+                )
+
+        stored_events: list[tuple[list[ObjectKey], list[int]]] = []
+
+        class RecordingListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                stored_events.append((list(keys), list(sizes)))
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                pass
+
+        adapter = BigtableL2Adapter(create_test_config(layer_group_size=0))
+        adapter.register_listener(RecordingListener())
+        try:
+            adapter._table = PartialStoreTable()
+            k0, k1 = create_test_key(640), create_test_key(641)
+            o0 = create_test_memory_obj(11, 256)
+            o1 = create_test_memory_obj(22, 256)
+
+            tid = adapter.submit_store_task([k0, k1], [o0, o1])
+            assert wait_for_event(adapter.get_store_event_fd())
+            res = adapter.pop_completed_store_tasks()[tid]
+
+            assert not res.is_successful()
+            assert res.bytes_transferred() == 0
+            assert adapter.get_usage().total_bytes_used == len(o0.byte_array)
+            assert stored_events == [([k0], [len(o0.byte_array)])]
+            with adapter._lock:
+                assert k0 in adapter._key_sizes
+                assert k1 not in adapter._key_sizes
+            with _BACKEND_LOCK:
+                assert adapter._key_encoder.encode_row_key(k0) in _BACKEND_DATA
+                assert adapter._key_encoder.encode_row_key(k1) not in _BACKEND_DATA
+        finally:
+            adapter.close()
+
+    def test_delete_partial_mutations_exception_group_cleans_up_deleted_keys(
+        self,
+    ) -> None:
+        class PartialDeleteTable(FakeTable):
+            async def bulk_mutate_rows(
+                self, entries, *, operation_timeout=None, **kwargs
+            ):
+                # Delete entry 0, fail entry 1
+                await super().bulk_mutate_rows(
+                    [entries[0]], operation_timeout=operation_timeout, **kwargs
+                )
+                raise MutationsExceptionGroup(
+                    [
+                        FailedMutationEntryError(
+                            1, entries[1], PermissionDenied("denied")
+                        )
+                    ],
+                    len(entries),
+                )
+
+        deleted_events: list[ObjectKey] = []
+
+        class RecordingListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                pass
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                deleted_events.extend(keys)
+
+        adapter = BigtableL2Adapter(
+            create_test_config(layer_group_size=2, num_layers=4, kv_size=2)
+        )
+        adapter.register_listener(RecordingListener())
+        try:
+            adapter._table = PartialDeleteTable()
+            k0, k1 = create_test_key(660), create_test_key(661)
+            o0 = create_test_memory_obj(33, 256)
+            o1 = create_test_memory_obj(44, 256)
+
+            tid = adapter.submit_store_task([k0, k1], [o0, o1])
+            assert wait_for_event(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[tid].is_successful()
+            assert adapter.get_usage().total_bytes_used == (
+                len(o0.byte_array) + len(o1.byte_array)
+            )
+
+            adapter.delete([k0, k1])
+
+            # k0 must be cleaned up locally; k1 must remain tracked
+            assert deleted_events == [k0]
+            assert adapter.get_usage().total_bytes_used == len(o1.byte_array)
+            k0_str = adapter._key_encoder.encode_row_key(k0).decode("utf-8")
+            k1_str = adapter._key_encoder.encode_row_key(k1).decode("utf-8")
+            assert adapter._exists_cache.get(k0_str) is None
+            assert adapter._exists_cache.get(k1_str) is True
+            with adapter._lock:
+                assert k0 not in adapter._key_sizes
+                assert k1 in adapter._key_sizes
+
+            # Re-storing k0 must actually write to Bigtable (not silently skip)
+            tid2 = adapter.submit_store_task([k0], [o0])
+            assert wait_for_event(adapter.get_store_event_fd())
+            res2 = adapter.pop_completed_store_tasks()[tid2]
+            assert res2.is_successful()
+            assert res2.bytes_transferred() == len(o0.byte_array)
+            with _BACKEND_LOCK:
+                assert adapter._key_encoder.encode_row_key(k0) in _BACKEND_DATA
+        finally:
+            adapter.close()
+
+    @pytest.mark.parametrize(
+        "error_pair",
+        [
+            (ServiceUnavailable("down"), InvalidArgument("bad")),
+            (InvalidArgument("bad"), ServiceUnavailable("down")),
+        ],
+    )
+    def test_store_preserves_connection_error_priority_across_mixed_failures(
+        self, error_pair: tuple[Exception, Exception]
+    ) -> None:
+        err0, err1 = error_pair
+
+        class MixedFailureTable(FakeTable):
+            async def bulk_mutate_rows(
+                self, entries, *, operation_timeout=None, **kwargs
+            ):
+                raise MutationsExceptionGroup(
+                    [
+                        FailedMutationEntryError(0, entries[0], err0),
+                        FailedMutationEntryError(1, entries[1], err1),
+                    ],
+                    len(entries),
+                )
+
+        adapter = BigtableL2Adapter(create_test_config(layer_group_size=0))
+        try:
+            adapter._table = MixedFailureTable()
+            for i in range(3):
+                tid = adapter.submit_store_task(
+                    [create_test_key(670 + i * 2), create_test_key(671 + i * 2)],
+                    [create_test_memory_obj(1, 256), create_test_memory_obj(2, 256)],
+                )
+                assert wait_for_event(adapter.get_store_event_fd())
+                assert not adapter.pop_completed_store_tasks()[tid].is_successful()
+
+            status = adapter.report_status()
+            assert status["connection_disabled"] is True
+            assert status["connection_failures"] == 3
+        finally:
+            adapter.close()
+
+    def test_bulk_mutate_entries_fallback_and_connection_error_cycle_guard(
+        self,
+    ) -> None:
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter import (
+            _bulk_mutate_entries,
+            _is_connection_error,
+        )
+
+        # Cyclic __cause__ must terminate cleanly without RecursionError
+        cyc_a = RuntimeError("a")
+        cyc_b = RuntimeError("b")
+        cyc_a.__cause__ = cyc_b
+        cyc_b.__cause__ = cyc_a
+        assert _is_connection_error(cyc_a) is False
+
+        # Third Party
+        from google.cloud.bigtable.data import DeleteAllFromRow, RowMutationEntry
+
+        # Fallback: out-of-range index, None index, duplicate index, non-entry sub-exc
+        entries = [
+            RowMutationEntry(b"k0", DeleteAllFromRow()),
+            RowMutationEntry(b"k1", DeleteAllFromRow()),
+        ]
+        malformed_cases = [
+            MutationsExceptionGroup(
+                [FailedMutationEntryError(None, entries[0], InvalidArgument("bad"))], 2
+            ),
+            MutationsExceptionGroup(
+                [FailedMutationEntryError(5, entries[0], InvalidArgument("bad"))], 2
+            ),
+            MutationsExceptionGroup(
+                [
+                    FailedMutationEntryError(0, entries[0], InvalidArgument("bad")),
+                    FailedMutationEntryError(0, entries[0], ServiceUnavailable("down")),
+                ],
+                2,
+            ),
+            MutationsExceptionGroup([InvalidArgument("not an entry error")], 2),
+        ]
+        for exc_group in malformed_cases:
+
+            class MalformedTable:
+                async def bulk_mutate_rows(
+                    self, entries, *, operation_timeout=None, _exc=exc_group
+                ):
+                    raise _exc
+
+            outcomes = asyncio.run(_bulk_mutate_entries(MalformedTable(), entries, 1.0))
+            assert outcomes == [exc_group, exc_group]
