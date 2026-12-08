@@ -64,6 +64,8 @@ from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
 
+_SHARD_SPLIT_THRESHOLD_BYTES = 150 * 1024 * 1024
+
 
 def _object_key_to_string(key: ObjectKey) -> str:
     """Return the shared L2 storage key."""
@@ -395,8 +397,13 @@ class BigtableL2Adapter(L2AdapterInterface):
             project=self._config.project_id,
             credentials=credentials,
         )
+        table_kwargs: dict[str, Any] = {}
+        if self._config.app_profile_id:
+            table_kwargs["app_profile_id"] = self._config.app_profile_id
         self._table = self._client.get_table(
-            self._config.instance_id, self._config.table_name
+            self._config.instance_id,
+            self._config.table_name,
+            **table_kwargs,
         )
         return self._table
 
@@ -689,9 +696,6 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         try:
             table = await self._get_table()
-            kwargs = {}
-            if self._config.app_profile_id:
-                kwargs["app_profile_id"] = self._config.app_profile_id
 
             sharding_enabled = self._config.layer_group_size > 0
 
@@ -762,7 +766,7 @@ class BigtableL2Adapter(L2AdapterInterface):
 
                         timestamp = (time.time_ns() // 1000000) * 1000
 
-                        if total_size < 150 * 1024 * 1024:
+                        if total_size < _SHARD_SPLIT_THRESHOLD_BYTES:
                             mutations = [
                                 SetCell(
                                     self._family_name,
@@ -777,7 +781,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                                     rk,
                                     mutations,
                                     operation_timeout=(self._config.write_timeout_sec),
-                                    **kwargs,
                                 )
                             except Exception as e:
                                 return e
@@ -799,7 +802,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                                         operation_timeout=(
                                             self._config.write_timeout_sec
                                         ),
-                                        **kwargs,
                                     )
                                 )
                             results = await asyncio.gather(
@@ -834,7 +836,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                             res = await table.bulk_mutate_rows(
                                 batch,
                                 operation_timeout=self._config.write_timeout_sec,
-                                **kwargs,
                             )
                             return res if res is not None else [None] * len(batch)
                         except Exception as e:
@@ -1184,15 +1185,10 @@ class BigtableL2Adapter(L2AdapterInterface):
                 indexed.append((key, key_str))
 
             if entries:
-                kwargs = {}
-                if self._config.app_profile_id:
-                    kwargs["app_profile_id"] = self._config.app_profile_id
-
                 # Bulk mutate row deletions
                 results = await table.bulk_mutate_rows(
                     entries,
                     operation_timeout=self._config.write_timeout_sec,
-                    **kwargs,
                 )
 
                 if results is None:

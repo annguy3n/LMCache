@@ -5,12 +5,15 @@ Unit tests for BigtableL2Adapter.
 
 # Standard
 from contextvars import ContextVar
+from typing import Any
 from unittest import mock
 import asyncio
 import threading
 
 # Third Party
 from google.api_core.exceptions import DeadlineExceeded
+from google.auth.credentials import AnonymousCredentials
+from google.cloud.bigtable.data import BigtableDataClientAsync
 import pytest
 import torch
 
@@ -63,7 +66,7 @@ class FakeRow:
 
 
 class FakeTable:
-    async def mutate_row(self, row_key, mutations, *, operation_timeout=None, **kwargs):
+    async def mutate_row(self, row_key, mutations, *, operation_timeout=None):
         err = _BACKEND_ERROR.get()
         if err:
             raise err
@@ -88,7 +91,7 @@ class FakeTable:
                 elif mut_type == "DeleteAllFromRow":
                     _BACKEND_DATA.pop(row_key, None)
 
-    async def bulk_mutate_rows(self, entries, *, operation_timeout=None, **kwargs):
+    async def bulk_mutate_rows(self, entries, *, operation_timeout=None):
         err = _BACKEND_ERROR.get()
         if err:
             raise err
@@ -147,8 +150,15 @@ class FakeBigtableDataClientAsync:
     def __init__(self, project: str, credentials=None):
         self.project = project
         self.credentials = credentials
+        self.table_app_profile_id: str | None = None
 
-    def get_table(self, instance_id: str, table_name: str):
+    def get_table(
+        self,
+        instance_id: str,
+        table_name: str,
+        app_profile_id: str | None = None,
+    ):
+        self.table_app_profile_id = app_profile_id
         return FakeTable()
 
     async def close(self):
@@ -176,14 +186,16 @@ def setup_bigtable_mocks():
         yield
 
 
-def create_test_config() -> BigtableL2AdapterConfig:
-    return BigtableL2AdapterConfig(
-        project_id=TEST_PROJECT,
-        instance_id=TEST_INSTANCE,
-        table_name=TEST_TABLE,
-        family_name="cf",
-        column_name="data",
-    )
+def create_test_config(**overrides: Any) -> BigtableL2AdapterConfig:
+    params: dict[str, Any] = {
+        "project_id": TEST_PROJECT,
+        "instance_id": TEST_INSTANCE,
+        "table_name": TEST_TABLE,
+        "family_name": "cf",
+        "column_name": "data",
+    }
+    params.update(overrides)
+    return BigtableL2AdapterConfig(**params)
 
 
 def create_test_key(chunk_id: int) -> ObjectKey:
@@ -825,3 +837,110 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+    @pytest.mark.parametrize("layer_group_size", [2, 0])
+    @pytest.mark.parametrize(
+        ("app_profile_id", "expected_profile_id"),
+        [("custom-profile", "custom-profile"), (None, None), ("", None)],
+    )
+    def test_app_profile_id_bound_on_table_and_works_across_ops(
+        self,
+        layer_group_size: int,
+        app_profile_id: str | None,
+        expected_profile_id: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = create_test_config(
+            layer_group_size=layer_group_size,
+            num_layers=4,
+            kv_size=2,
+            app_profile_id=app_profile_id,
+        )
+        adapter = BigtableL2Adapter(cfg)
+        try:
+            key1 = create_test_key(501)
+            obj1 = create_test_memory_obj(42, 256)
+
+            # Store (normal path)
+            store_id = adapter.submit_store_task([key1], [obj1])
+            assert wait_for_event(adapter.get_store_event_fd())
+            completed = adapter.pop_completed_store_tasks()
+            assert completed[store_id].is_successful()
+            client: Any = adapter._client
+            assert isinstance(client, FakeBigtableDataClientAsync)
+            assert client.table_app_profile_id == expected_profile_id
+
+            # Sharded >=150 MiB split-write mutate_row path
+            if layer_group_size > 0:
+                monkeypatch.setattr(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "_SHARD_SPLIT_THRESHOLD_BYTES",
+                    1,
+                )
+                key2 = create_test_key(502)
+                obj2 = create_test_memory_obj(99, 256)
+                split_id = adapter.submit_store_task([key2], [obj2])
+                assert wait_for_event(adapter.get_store_event_fd())
+                assert adapter.pop_completed_store_tasks()[split_id].is_successful()
+
+            # Invalidate exists cache so lookup exercises FakeTable.read_row
+            key1_str = adapter._key_encoder.encode_row_key(key1).decode("utf-8")
+            adapter._exists_cache.invalidate(key1_str)
+
+            # Lookup, load, unlock, and delete
+            lookup_id = adapter.submit_lookup_and_lock_task([key1], {0: _EMPTY_LAYOUT})
+            assert wait_for_event(adapter.get_lookup_and_lock_event_fd())
+            bitmap = adapter.query_lookup_and_lock_result(lookup_id)
+            assert bitmap is not None and bitmap.test(0)
+
+            dst = create_test_memory_obj(0, 256)
+            load_id = adapter.submit_load_task([key1], [dst])
+            assert wait_for_event(adapter.get_load_event_fd())
+            load_bitmap = adapter.query_load_result(load_id)
+            assert load_bitmap is not None and load_bitmap.test(0)
+            assert dst.tensor is not None and obj1.tensor is not None
+            assert torch.equal(dst.tensor, obj1.tensor)
+
+            adapter.submit_unlock([key1])
+            adapter.delete([key1])
+            with _BACKEND_LOCK:
+                assert adapter._key_encoder.encode_row_key(key1) not in _BACKEND_DATA
+        finally:
+            adapter.close()
+
+    @pytest.mark.filterwarnings("ignore:Connecting to Bigtable emulator:RuntimeWarning")
+    @pytest.mark.parametrize(
+        ("configured", "expected"),
+        [("analytics-profile", "analytics-profile"), (None, None), ("", None)],
+    )
+    def test_app_profile_id_real_table_async_binding(
+        self,
+        configured: str | None,
+        expected: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("BIGTABLE_EMULATOR_HOST", "127.0.0.1:0")
+        monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+        monkeypatch.delenv("GOOGLE_API_USE_MTLS_ENDPOINT", raising=False)
+        monkeypatch.delenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raising=False)
+
+        adapter = BigtableL2Adapter(create_test_config(app_profile_id=configured))
+        try:
+            with (
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "BigtableDataClientAsync",
+                    BigtableDataClientAsync,
+                ),
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "google.auth.default",
+                    return_value=(AnonymousCredentials(), TEST_PROJECT),
+                ),
+            ):
+                table = asyncio.run_coroutine_threadsafe(
+                    adapter._get_table(), adapter._loop
+                ).result(timeout=5.0)
+                assert table.app_profile_id == expected
+        finally:
+            adapter.close()
