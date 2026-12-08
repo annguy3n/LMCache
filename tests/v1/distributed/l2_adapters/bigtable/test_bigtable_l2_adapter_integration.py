@@ -168,7 +168,7 @@ class TestBigtableL2AdapterIntegration:
             def __init__(self):
                 self.deleted = []
 
-            def on_l2_keys_stored(self, keys):
+            def on_l2_keys_stored(self, keys, sizes):
                 pass
 
             def on_l2_keys_accessed(self, keys):

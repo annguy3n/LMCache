@@ -351,7 +351,7 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         # Google async Bigtable client (initialized lazily)
         self._client: Optional[BigtableDataClientAsync] = None
-        self._table = None
+        self._table: Any = None
 
         # Dedicated background loop & thread
         self._loop = asyncio.new_event_loop()
@@ -548,18 +548,15 @@ class BigtableL2Adapter(L2AdapterInterface):
         if not deletable:
             return
 
+        wait_timeout = max(30.0, self._config.write_timeout_sec + 5.0)
         fut = asyncio.run_coroutine_threadsafe(
             self._execute_delete(deletable),
             self._loop,
         )
         try:
-            deleted_keys, deleted_sizes = fut.result(timeout=30.0)
+            fut.result(timeout=wait_timeout)
         except Exception as e:
             logger.warning("BigtableL2Adapter delete failed: %s", e)
-            return
-
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
 
     # ------------------------------------------------------------------
     # Cleanup & Status
@@ -1163,9 +1160,7 @@ class BigtableL2Adapter(L2AdapterInterface):
         if ghost_keys:
             self._notify_keys_deleted(ghost_keys, ghost_sizes)
 
-    async def _execute_delete(
-        self, keys: list[ObjectKey]
-    ) -> tuple[list[ObjectKey], list[int]]:
+    async def _execute_delete(self, keys: list[ObjectKey]) -> None:
         """Run DELETE row mutations for each key."""
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
@@ -1216,7 +1211,8 @@ class BigtableL2Adapter(L2AdapterInterface):
         except Exception as e:
             logger.exception("BigtableL2Adapter delete failed: %s", e)
 
-        return deleted_keys, deleted_sizes
+        if deleted_keys:
+            self._notify_keys_deleted(deleted_keys, deleted_sizes)
 
 
 # ---------------------------------------------------------------------------

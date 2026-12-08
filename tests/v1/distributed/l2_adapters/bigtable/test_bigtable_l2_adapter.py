@@ -5,6 +5,7 @@ Unit tests for BigtableL2Adapter.
 
 # Standard
 from contextvars import ContextVar
+from typing import Any
 from unittest import mock
 import asyncio
 import threading
@@ -176,14 +177,16 @@ def setup_bigtable_mocks():
         yield
 
 
-def create_test_config() -> BigtableL2AdapterConfig:
-    return BigtableL2AdapterConfig(
-        project_id=TEST_PROJECT,
-        instance_id=TEST_INSTANCE,
-        table_name=TEST_TABLE,
-        family_name="cf",
-        column_name="data",
-    )
+def create_test_config(**overrides: Any) -> BigtableL2AdapterConfig:
+    params: dict[str, Any] = {
+        "project_id": TEST_PROJECT,
+        "instance_id": TEST_INSTANCE,
+        "table_name": TEST_TABLE,
+        "family_name": "cf",
+        "column_name": "data",
+    }
+    params.update(overrides)
+    return BigtableL2AdapterConfig(**params)
 
 
 def create_test_key(chunk_id: int) -> ObjectKey:
@@ -357,7 +360,7 @@ class TestBigtableL2Adapter:
             def __init__(self):
                 self.deleted = []
 
-            def on_l2_keys_stored(self, keys):
+            def on_l2_keys_stored(self, keys, sizes):
                 pass
 
             def on_l2_keys_accessed(self, keys):
@@ -752,7 +755,7 @@ class TestBigtableL2Adapter:
             def __init__(self):
                 self.deleted = []
 
-            def on_l2_keys_stored(self, keys):
+            def on_l2_keys_stored(self, keys, sizes):
                 pass
 
             def on_l2_keys_accessed(self, keys):
@@ -825,3 +828,127 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+    def test_delete_notifies_on_loop_even_after_caller_wait_timeout(self) -> None:
+        delete_started = threading.Event()
+        release_delete = threading.Event()
+        deleted_events: list[ObjectKey] = []
+        notify_threads: list[int] = []
+
+        class SlowDeleteTable(FakeTable):
+            async def bulk_mutate_rows(
+                self, entries, *, operation_timeout=None, **kwargs
+            ):
+                delete_started.set()
+                while not release_delete.is_set():
+                    await asyncio.sleep(0.01)
+                return await super().bulk_mutate_rows(
+                    entries, operation_timeout=operation_timeout, **kwargs
+                )
+
+        class RecordingListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                pass
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                notify_threads.append(threading.get_ident())
+                deleted_events.extend(keys)
+
+        adapter = BigtableL2Adapter(
+            create_test_config(layer_group_size=2, num_layers=4, kv_size=2)
+        )
+        adapter.register_listener(RecordingListener())
+        try:
+            adapter._table = SlowDeleteTable()
+            key = ObjectKey(
+                chunk_hash=b"\x11" * 16,
+                model_name="test-model",
+                kv_rank=0,
+                object_group_id=0,
+                cache_salt="tenant-a",
+            )
+            obj = create_test_memory_obj(11, 256)
+
+            tid = adapter.submit_store_task([key], [obj])
+            assert wait_for_event(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[tid].is_successful()
+            assert adapter.get_usage().total_bytes_used == len(obj.byte_array)
+            assert adapter.get_usage().bytes_by_cache_salt["tenant-a"] == len(
+                obj.byte_array
+            )
+
+            # Force caller-side fut.result() to time out while _execute_delete runs
+            orig_run_coro = asyncio.run_coroutine_threadsafe
+
+            def short_wait_run_coro(coro, loop):
+                real_fut = orig_run_coro(coro, loop)
+
+                class ShortTimeoutFuture:
+                    def result(self, timeout=None):
+                        return real_fut.result(timeout=0.05)
+
+                return ShortTimeoutFuture()
+
+            with mock.patch(
+                "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                "asyncio.run_coroutine_threadsafe",
+                side_effect=short_wait_run_coro,
+            ):
+                adapter.delete([key])
+
+            assert delete_started.wait(timeout=5.0)
+            release_delete.set()
+
+            # Even though delete() timed out on caller thread, _execute_delete must
+            # still fire _notify_keys_deleted on _loop_thread with zero byte leak.
+            assert wait_until(lambda: key in deleted_events)
+            assert notify_threads == [adapter._loop_thread.ident]
+            assert adapter.get_usage().total_bytes_used == 0
+            assert "tenant-a" not in adapter.get_usage().bytes_by_cache_salt
+        finally:
+            release_delete.set()
+            adapter.close()
+
+    @pytest.mark.parametrize(
+        ("write_timeout_sec", "expected_wait_timeout"),
+        [(0.5, 30.0), (45.0, 50.0)],
+    )
+    def test_delete_wait_timeout_scales_with_write_timeout_sec(
+        self, write_timeout_sec: float, expected_wait_timeout: float
+    ) -> None:
+        observed_timeouts: list[float | None] = []
+        orig_run_coro = asyncio.run_coroutine_threadsafe
+
+        def capture_timeout_run_coro(coro, loop):
+            real_fut = orig_run_coro(coro, loop)
+
+            class RecordingFuture:
+                def result(self, timeout=None):
+                    observed_timeouts.append(timeout)
+                    return real_fut.result(timeout=timeout)
+
+            return RecordingFuture()
+
+        adapter = BigtableL2Adapter(
+            create_test_config(write_timeout_sec=write_timeout_sec)
+        )
+        try:
+            key = create_test_key(801)
+            obj = create_test_memory_obj(22, 256)
+            tid = adapter.submit_store_task([key], [obj])
+            assert wait_for_event(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[tid].is_successful()
+
+            with mock.patch(
+                "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                "asyncio.run_coroutine_threadsafe",
+                side_effect=capture_timeout_run_coro,
+            ):
+                adapter.delete([key])
+
+            assert observed_timeouts == [expected_wait_timeout]
+        finally:
+            adapter.close()
