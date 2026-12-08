@@ -8,8 +8,11 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Optional, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Optional
 import asyncio
+import concurrent.futures
+import inspect
 import threading
 
 if TYPE_CHECKING:
@@ -63,6 +66,9 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+_LOOP_STARTUP_TIMEOUT_SEC = 5.0
+_CLOSE_TIMEOUT_SEC = 10.0
 
 
 def _object_key_to_string(key: ObjectKey) -> str:
@@ -152,16 +158,52 @@ def _extract_shards_from_row(row: Any, family_name: str) -> dict[str, bytes]:
 
 
 def _prepare_bytes(blob: Any) -> bytes:
-    if isinstance(blob, (bytes, bytearray)):
-        return cast(bytes, blob)
+    if isinstance(blob, bytes):
+        return blob
     return bytes(blob)
 
 
 def _prepare_and_shard(
     sharder: BigtablePayloadSharder, blob: Any
 ) -> tuple[bytes, dict[str, bytes]]:
-    data_bytes = blob if isinstance(blob, (bytes, bytearray)) else bytes(blob)
-    return cast(bytes, data_bytes), sharder.shard(cast(bytes, data_bytes))
+    data_bytes = blob if isinstance(blob, bytes) else bytes(blob)
+    return data_bytes, sharder.shard(data_bytes)
+
+
+async def _run_in_daemon_thread(
+    loop: asyncio.AbstractEventLoop, fn: Callable[[], Any]
+) -> Any:
+    """Run blocking credential I/O off the event loop and outside the L1 executor."""
+    fut: asyncio.Future[Any] = loop.create_future()
+
+    def _set_exception(e: BaseException) -> None:
+        if not fut.done():
+            fut.set_exception(e)
+
+    def _set_result(r: Any) -> None:
+        if not fut.done():
+            fut.set_result(r)
+
+    def _worker() -> None:
+        try:
+            result = fn()
+        except BaseException as exc:
+            try:
+                loop.call_soon_threadsafe(_set_exception, exc)
+            except RuntimeError:
+                pass
+        else:
+            try:
+                loop.call_soon_threadsafe(_set_result, result)
+            except RuntimeError:
+                pass
+
+    threading.Thread(
+        target=_worker,
+        daemon=True,
+        name="bigtable-l2-adapter-auth",
+    ).start()
+    return await fut
 
 
 class BigtableL2AdapterConfig(L2AdapterConfigBase):
@@ -351,18 +393,42 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         # Google async Bigtable client (initialized lazily)
         self._client: Optional[BigtableDataClientAsync] = None
-        self._table = None
+        self._table: Any = None
+        self._init_lock: Optional[asyncio.Lock] = None
+        self._closed = False
+        self._teardown_complete = False
+        self._close_lock = threading.Lock()
+        self._stop_future: Optional[concurrent.futures.Future[None]] = None
 
         # Dedicated background loop & thread
         self._loop = asyncio.new_event_loop()
+        self._loop_ready = threading.Event()
         self._loop_thread = threading.Thread(
             target=self._run_event_loop,
             daemon=True,
             name="bigtable-l2-adapter-loop",
         )
-        self._loop_thread.start()
-
-        self._closed = False
+        try:
+            self._loop_thread.start()
+        except Exception:
+            self._closed = True
+            self._teardown_complete = True
+            self._loop.close()
+            self._store_efd.close()
+            self._lookup_efd.close()
+            self._load_efd.close()
+            raise
+        if not self._loop_ready.wait(timeout=_LOOP_STARTUP_TIMEOUT_SEC):
+            self._closed = True
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._loop_thread.join(timeout=_LOOP_STARTUP_TIMEOUT_SEC)
+            if not self._loop_thread.is_alive():
+                self._loop.close()
+            self._teardown_complete = True
+            self._store_efd.close()
+            self._lookup_efd.close()
+            self._load_efd.close()
+            raise RuntimeError("Timed out starting BigtableL2Adapter event loop")
         logger.info(
             "Initialized BigtableL2Adapter (project=%s, instance=%s, table=%s)",
             config.project_id,
@@ -374,31 +440,66 @@ class BigtableL2Adapter(L2AdapterInterface):
     # Lazy client initialization
     # ------------------------------------------------------------------
 
+    def _load_credentials(self) -> Any:
+        """Resolve Google Cloud credentials synchronously (runs off event loop)."""
+        if self._config.credentials_path:
+            # Third Party
+            from google.oauth2 import service_account
+
+            return service_account.Credentials.from_service_account_file(
+                self._config.credentials_path
+            )
+        credentials, _ = google.auth.default()
+        return credentials
+
     async def _get_table(self):
         """Lazily build and return TableAsync instance."""
         if self._table is not None:
             return self._table
 
-        # Resolve credentials
-        if self._config.credentials_path:
-            # Third Party
-            from google.oauth2 import service_account
+        if self._init_lock is None:
+            self._init_lock = asyncio.Lock()
 
-            credentials = service_account.Credentials.from_service_account_file(
-                self._config.credentials_path
+        async with self._init_lock:
+            if self._table is not None:
+                return self._table
+
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("BigtableL2Adapter is closed")
+
+            # Resolve credentials without blocking the event loop or L1 executor
+            credentials = await _run_in_daemon_thread(
+                self._loop, self._load_credentials
             )
-        else:
-            credentials, _ = google.auth.default()
 
-        # Build client & get table reference
-        self._client = BigtableDataClientAsync(
-            project=self._config.project_id,
-            credentials=credentials,
-        )
-        self._table = self._client.get_table(
-            self._config.instance_id, self._config.table_name
-        )
-        return self._table
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("BigtableL2Adapter is closed")
+
+            # Build client & get table reference
+            client = BigtableDataClientAsync(
+                project=self._config.project_id,
+                credentials=credentials,
+            )
+            try:
+                table = client.get_table(
+                    self._config.instance_id, self._config.table_name
+                )
+            except BaseException:
+                try:
+                    close_result = client.close()
+                    if inspect.isawaitable(close_result):
+                        await close_result
+                except Exception:
+                    logger.warning(
+                        "Error closing Bigtable client after failed get_table()",
+                        exc_info=True,
+                    )
+                raise
+            self._client = client
+            self._table = table
+            return self._table
 
     # ------------------------------------------------------------------
     # Event Fd Interface
@@ -429,20 +530,18 @@ class BigtableL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._closed or self._connection_disabled:
                 self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
-                disabled = True
-            else:
-                disabled = False
+                self._safe_notify_locked(self._store_efd)
+                return task_id
 
-        if disabled:
-            self._store_efd.notify()
-            return task_id
-
-        asyncio.run_coroutine_threadsafe(
-            self._execute_store(list(keys), list(objects), task_id),
-            self._loop,
-        )
+            coro = self._execute_store(list(keys), list(objects), task_id)
+            try:
+                asyncio.run_coroutine_threadsafe(coro, self._loop)
+            except RuntimeError:
+                coro.close()
+                self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+                self._safe_notify_locked(self._store_efd)
         return task_id
 
     def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
@@ -465,20 +564,18 @@ class BigtableL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._closed or self._connection_disabled:
                 self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
-                disabled = True
-            else:
-                disabled = False
+                self._safe_notify_locked(self._lookup_efd)
+                return task_id
 
-        if disabled:
-            self._lookup_efd.notify()
-            return task_id
-
-        asyncio.run_coroutine_threadsafe(
-            self._execute_lookup(list(keys), task_id),
-            self._loop,
-        )
+            coro = self._execute_lookup(list(keys), task_id)
+            try:
+                asyncio.run_coroutine_threadsafe(coro, self._loop)
+            except RuntimeError:
+                coro.close()
+                self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
+                self._safe_notify_locked(self._lookup_efd)
         return task_id
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
@@ -510,20 +607,18 @@ class BigtableL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._next_task_id
             self._next_task_id += 1
-            if self._connection_disabled:
+            if self._closed or self._connection_disabled:
                 self._completed_load_tasks[task_id] = Bitmap(len(keys))
-                disabled = True
-            else:
-                disabled = False
+                self._safe_notify_locked(self._load_efd)
+                return task_id
 
-        if disabled:
-            self._load_efd.notify()
-            return task_id
-
-        asyncio.run_coroutine_threadsafe(
-            self._execute_load(list(keys), list(objects), task_id),
-            self._loop,
-        )
+            coro = self._execute_load(list(keys), list(objects), task_id)
+            try:
+                asyncio.run_coroutine_threadsafe(coro, self._loop)
+            except RuntimeError:
+                coro.close()
+                self._completed_load_tasks[task_id] = Bitmap(len(keys))
+                self._safe_notify_locked(self._load_efd)
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
@@ -541,17 +636,17 @@ class BigtableL2Adapter(L2AdapterInterface):
             return
 
         with self._lock:
-            if self._connection_disabled:
+            if self._closed or self._connection_disabled:
                 return
             deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
-
-        if not deletable:
-            return
-
-        fut = asyncio.run_coroutine_threadsafe(
-            self._execute_delete(deletable),
-            self._loop,
-        )
+            if not deletable:
+                return
+            coro = self._execute_delete(deletable)
+            try:
+                fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            except RuntimeError:
+                coro.close()
+                return
         try:
             deleted_keys, deleted_sizes = fut.result(timeout=30.0)
         except Exception as e:
@@ -570,9 +665,10 @@ class BigtableL2Adapter(L2AdapterInterface):
         with self._lock:
             failures = self._connection_failures
             disabled = self._connection_disabled
+            closed = self._closed
         usage = self.get_usage()
         return {
-            "is_healthy": self._loop_thread.is_alive() and not disabled,
+            "is_healthy": not closed and self._loop_thread.is_alive() and not disabled,
             "type": "BigtableL2Adapter",
             "project_id": self._config.project_id,
             "instance_id": self._config.instance_id,
@@ -587,46 +683,107 @@ class BigtableL2Adapter(L2AdapterInterface):
         """Return the memory tags of this adapter: remote storage."""
         return MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
-    def close(self) -> None:
-        """See base class."""
-        if self._closed:
+    def _safe_notify_locked(self, efd: Any) -> None:
+        """Signal ``efd`` while ``self._lock`` is held if teardown has not closed it."""
+        if self._teardown_complete:
             return
-        self._closed = True
-
-        async def _stop_tasks():
-            tasks = [
-                t
-                for t in asyncio.all_tasks(self._loop)
-                if t is not asyncio.current_task()
-            ]
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-            # Close Bigtable client safely
-            if self._client is not None:
-                await self._client.close()
-
-        if self._loop.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
-                    timeout=5
-                )
-            except Exception:
-                pass
-            self._loop.call_soon_threadsafe(self._loop.stop)
-
-        self._loop_thread.join(timeout=5)
         try:
-            self._loop.close()
-        except Exception:
+            efd.notify()
+        except (OSError, ValueError):
             pass
 
-        self._store_efd.close()
-        self._lookup_efd.close()
-        self._load_efd.close()
-        logger.info("BigtableL2Adapter closed")
+    def _safe_notify(self, efd: Any) -> None:
+        """Signal ``efd`` safely without racing ``close()`` fd teardown."""
+        with self._lock:
+            self._safe_notify_locked(efd)
+
+    def close(self) -> None:
+        """See base class."""
+        with self._lock:
+            if self._teardown_complete:
+                return
+            self._closed = True
+
+        async def _stop_tasks() -> None:
+            try:
+                tasks = [
+                    t
+                    for t in asyncio.all_tasks(self._loop)
+                    if t is not asyncio.current_task()
+                ]
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                try:
+                    client = self._client
+                    self._client = None
+                    self._table = None
+                    if client is not None:
+                        try:
+                            close_result = client.close()
+                            if inspect.isawaitable(close_result):
+                                await close_result
+                        except (Exception, asyncio.CancelledError):
+                            logger.warning(
+                                "Error closing Bigtable client during shutdown",
+                                exc_info=True,
+                            )
+                finally:
+                    # Drain default executor workers reading non-owning L1
+                    # memoryviews before close() returns and StorageManager
+                    # unmaps the L1 arena.
+                    await self._loop.shutdown_default_executor()
+
+        with self._close_lock:
+            with self._lock:
+                if self._teardown_complete:
+                    return
+
+            if self._loop.is_running():
+                if self._stop_future is None or (
+                    self._stop_future.done()
+                    and (
+                        self._stop_future.cancelled()
+                        or self._stop_future.exception() is not None
+                    )
+                ):
+                    stop_coro = _stop_tasks()
+                    try:
+                        self._stop_future = asyncio.run_coroutine_threadsafe(
+                            stop_coro, self._loop
+                        )
+                    except RuntimeError:
+                        stop_coro.close()
+                        self._stop_future = None
+                if self._stop_future is not None:
+                    try:
+                        self._stop_future.result(timeout=_CLOSE_TIMEOUT_SEC)
+                    except Exception as e:
+                        raise RuntimeError(
+                            f"BigtableL2Adapter failed to drain tasks during "
+                            f"close(): {e}"
+                        ) from e
+                if self._loop.is_running():
+                    self._loop.call_soon_threadsafe(self._loop.stop)
+
+            self._loop_thread.join(timeout=_CLOSE_TIMEOUT_SEC)
+            if self._loop_thread.is_alive():
+                raise RuntimeError(
+                    "BigtableL2Adapter event loop thread did not terminate "
+                    "during close()"
+                )
+
+            if not self._loop.is_closed():
+                self._loop.close()
+
+            with self._lock:
+                self._teardown_complete = True
+                self._store_efd.close()
+                self._lookup_efd.close()
+                self._load_efd.close()
+            logger.info("BigtableL2Adapter closed")
 
     # ------------------------------------------------------------------
     # Internal: Event Loop
@@ -634,6 +791,8 @@ class BigtableL2Adapter(L2AdapterInterface):
 
     def _run_event_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
+        self._init_lock = asyncio.Lock()
+        self._loop.call_soon(self._loop_ready.set)
         self._loop.run_forever()
 
     def _record_connection_outcome(self, exc: Optional[BaseException]) -> None:
@@ -901,7 +1060,7 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         if newly_stored_keys:
             self._notify_keys_stored(newly_stored_keys, newly_stored_sizes)
-        self._store_efd.notify()
+        self._safe_notify(self._store_efd)
 
     async def _execute_lookup(
         self,
@@ -998,7 +1157,7 @@ class BigtableL2Adapter(L2AdapterInterface):
                         else:
                             self._locked_keys[key] -= 1
                 self._completed_lookup_tasks[task_id] = bitmap
-            self._lookup_efd.notify()
+            self._safe_notify(self._lookup_efd)
             if not isinstance(e, asyncio.CancelledError):
                 logger.exception("BigtableL2Adapter lookup failed: %s", e)
                 self._record_connection_outcome(e)
@@ -1006,7 +1165,7 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
-        self._lookup_efd.notify()
+        self._safe_notify(self._lookup_efd)
 
         # Update base access notifications
         accessed = [keys[i] for i in range(len(keys)) if bitmap.test(i)]
@@ -1159,7 +1318,7 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         with self._lock:
             self._completed_load_tasks[task_id] = bitmap
-        self._load_efd.notify()
+        self._safe_notify(self._load_efd)
         if ghost_keys:
             self._notify_keys_deleted(ghost_keys, ghost_sizes)
 

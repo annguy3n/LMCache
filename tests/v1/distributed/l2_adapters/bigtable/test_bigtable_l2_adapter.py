@@ -5,6 +5,7 @@ Unit tests for BigtableL2Adapter.
 
 # Standard
 from contextvars import ContextVar
+from typing import Any
 from unittest import mock
 import asyncio
 import threading
@@ -176,14 +177,16 @@ def setup_bigtable_mocks():
         yield
 
 
-def create_test_config() -> BigtableL2AdapterConfig:
-    return BigtableL2AdapterConfig(
-        project_id=TEST_PROJECT,
-        instance_id=TEST_INSTANCE,
-        table_name=TEST_TABLE,
-        family_name="cf",
-        column_name="data",
-    )
+def create_test_config(**overrides: Any) -> BigtableL2AdapterConfig:
+    params: dict[str, Any] = {
+        "project_id": TEST_PROJECT,
+        "instance_id": TEST_INSTANCE,
+        "table_name": TEST_TABLE,
+        "family_name": "cf",
+        "column_name": "data",
+    }
+    params.update(overrides)
+    return BigtableL2AdapterConfig(**params)
 
 
 def create_test_key(chunk_id: int) -> ObjectKey:
@@ -825,3 +828,232 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+    def test_close_drains_default_executor_before_returning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        worker_entered = threading.Event()
+        worker_finished = threading.Event()
+
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import bigtable_l2_adapter as bt_mod
+
+        orig_prepare = bt_mod._prepare_and_shard
+
+        def slow_prepare(sharder, blob):
+            worker_entered.set()
+            # Standard
+            import time
+
+            time.sleep(0.25)
+            result = orig_prepare(sharder, blob)
+            worker_finished.set()
+            return result
+
+        monkeypatch.setattr(bt_mod, "_prepare_and_shard", slow_prepare)
+        adapter = BigtableL2Adapter(
+            create_test_config(layer_group_size=2, num_layers=4, kv_size=2)
+        )
+        key = create_test_key(701)
+        obj = create_test_memory_obj(1, 256)
+        adapter.submit_store_task([key], [obj])
+        assert worker_entered.wait(timeout=5.0)
+
+        adapter.close()
+        # Executor worker reading L1 memoryview must finish BEFORE close() returns
+        assert worker_finished.is_set()
+        assert not adapter._loop_thread.is_alive()
+
+    def test_close_immediately_after_init_joins_loop_and_marks_unhealthy(self) -> None:
+        adapter = BigtableL2Adapter(create_test_config())
+        assert adapter._loop.is_running()
+        adapter.close()
+
+        assert not adapter._loop_thread.is_alive()
+        assert adapter._loop.is_closed()
+        assert adapter.report_status()["is_healthy"] is False
+        # Idempotent second close
+        adapter.close()
+
+    def test_close_timeout_raises_keeps_eventfds_open_and_allows_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import bigtable_l2_adapter as bt_mod
+
+        monkeypatch.setattr(bt_mod, "_CLOSE_TIMEOUT_SEC", 0.15)
+        listener_entered = threading.Event()
+        release_listener = threading.Event()
+        notify_errors: list[BaseException] = []
+
+        class BlockingListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                listener_entered.set()
+                release_listener.wait(timeout=5.0)
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                pass
+
+        adapter = BigtableL2Adapter(create_test_config())
+        adapter.register_listener(BlockingListener())
+        orig_notify = adapter._store_efd.notify
+
+        def checked_notify() -> None:
+            try:
+                orig_notify()
+            except BaseException as exc:
+                notify_errors.append(exc)
+                raise
+
+        monkeypatch.setattr(adapter._store_efd, "notify", checked_notify)
+
+        try:
+            adapter.submit_store_task(
+                [create_test_key(710)], [create_test_memory_obj(2, 256)]
+            )
+            assert listener_entered.wait(timeout=5.0)
+
+            # First close() must raise RuntimeError rather than silently returning
+            # or closing eventfds under the live coroutine.
+            with pytest.raises(RuntimeError, match="failed to drain"):
+                adapter.close()
+
+            assert adapter._loop_thread.is_alive()
+            assert adapter.report_status()["is_healthy"] is False
+
+            # Release the slow listener; eventfd notification must not raise
+            release_listener.set()
+            assert wait_for_event(adapter.get_store_event_fd(), timeout=5.0)
+            assert notify_errors == []
+
+            # Retry close() must now complete cleanly
+            monkeypatch.setattr(bt_mod, "_CLOSE_TIMEOUT_SEC", 5.0)
+            adapter.close()
+            assert not adapter._loop_thread.is_alive()
+            assert adapter._loop.is_closed()
+        finally:
+            release_listener.set()
+            monkeypatch.setattr(bt_mod, "_CLOSE_TIMEOUT_SEC", 5.0)
+            if adapter._loop_thread.is_alive():
+                adapter.close()
+
+    def test_get_table_offloads_slow_credentials_and_aborts_if_closed(self) -> None:
+        auth_entered = threading.Event()
+        release_auth = threading.Event()
+        created_clients: list[object] = []
+
+        class TrackingClient(FakeBigtableDataClientAsync):
+            def __init__(self, project: str, credentials=None):
+                super().__init__(project, credentials)
+                created_clients.append(self)
+
+        def slow_auth_default():
+            auth_entered.set()
+            release_auth.wait(timeout=5.0)
+            return (object(), TEST_PROJECT)
+
+        adapter = BigtableL2Adapter(create_test_config())
+        try:
+            with (
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "google.auth.default",
+                    side_effect=slow_auth_default,
+                ),
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "BigtableDataClientAsync",
+                    TrackingClient,
+                ),
+            ):
+                adapter.submit_store_task(
+                    [create_test_key(720)], [create_test_memory_obj(3, 256)]
+                )
+                assert auth_entered.wait(timeout=5.0)
+
+                # Event loop must stay responsive while credential I/O blocks
+                async def _ping() -> str:
+                    return "pong"
+
+                assert (
+                    asyncio.run_coroutine_threadsafe(_ping(), adapter._loop).result(
+                        timeout=2.0
+                    )
+                    == "pong"
+                )
+
+                # Closing while auth is still blocked must succeed cleanly without
+                # waiting for the hung metadata thread or leaking a client
+                adapter.close()
+                assert not adapter._loop_thread.is_alive()
+
+            release_auth.set()
+            assert created_clients == []
+            assert adapter._client is None
+        finally:
+            release_auth.set()
+            if adapter._loop_thread.is_alive():
+                adapter.close()
+
+    def test_close_drains_executor_when_client_close_raises_cancelled_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import bigtable_l2_adapter as bt_mod
+
+        worker_entered = threading.Event()
+        worker_finished = threading.Event()
+        orig_prepare = bt_mod._prepare_bytes
+
+        def slow_prepare(blob):
+            worker_entered.set()
+            # Standard
+            import time
+
+            time.sleep(0.15)
+            res = orig_prepare(blob)
+            worker_finished.set()
+            return res
+
+        class CancelledCloseClient(FakeBigtableDataClientAsync):
+            async def close(self):
+                raise asyncio.CancelledError()
+
+        monkeypatch.setattr(bt_mod, "_prepare_bytes", slow_prepare)
+        with mock.patch(
+            "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+            "BigtableDataClientAsync",
+            CancelledCloseClient,
+        ):
+            adapter = BigtableL2Adapter(create_test_config(layer_group_size=0))
+            adapter.submit_store_task(
+                [create_test_key(730)], [create_test_memory_obj(4, 256)]
+            )
+            assert worker_entered.wait(timeout=5.0)
+            adapter.close()
+            assert worker_finished.is_set()
+            assert not adapter._loop_thread.is_alive()
+
+    def test_prepare_bytes_coerces_bytearray_to_immutable_bytes(self) -> None:
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter import (
+            _prepare_and_shard,
+            _prepare_bytes,
+        )
+        from lmcache.v1.distributed.l2_adapters.bigtable_sharder import (
+            BigtablePayloadSharder,
+        )
+
+        buf = bytearray(b"abcdefgh" * 8)
+        prepared = _prepare_bytes(buf)
+        assert type(prepared) is bytes
+        sharder = BigtablePayloadSharder(layer_group_size=2, num_layers=4, kv_size=2)
+        sharded_bytes, shards = _prepare_and_shard(sharder, buf)
+        assert type(sharded_bytes) is bytes
+        buf[:] = b"X" * len(buf)
+        assert prepared == b"abcdefgh" * 8
+        assert sharded_bytes == b"abcdefgh" * 8
+        assert all(type(v) is bytes for v in shards.values())
